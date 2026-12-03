@@ -117,7 +117,7 @@ transactions, FOCIL fallback blocks, `0x03` config changes, `DelegateAuthenticat
 `ThresholdAuthenticator`.
 
 **Authorization is never aggregated.** The `_actors[actorId][account]` lookup, fail-closed `scope`
-check (`ADMIN`, `OPERATOR`, `SPONSOR`), `expiry`, revocation, `FLAG_DEFAULT_EOA_REVOKED`, and nonce
+check (`ADMIN`, `OPERATOR`, `SPONSOR`, `POLICY`), `expiry`, revocation, `FLAG_DEFAULT_EOA_REVOKED`, and nonce
 always execute inline at the transaction's exact position in the block. The block proof is an
 order-independent set of cryptographic facts; an actor revoked earlier in the same block still fails at
 its position even though its signature was proven.
@@ -125,8 +125,10 @@ its position even though its signature was proven.
 ### Dependency Declaration Entry (`0x04`) and Fact Extraction
 
 Any `0x01` signature consumed *inside* EVM execution — including ERC-1271 (`Permit`, orders, SIWE),
-`ThresholdAuthenticator` PQ leaf approvals, `DelegateAuthenticator` nested PQ auth, or account-storage
-policy grants — MUST be declared in the transaction's `account_changes` list via entry type `0x04`:
+`ThresholdAuthenticator` PQ leaf approvals, or `DelegateAuthenticator` nested PQ auth — MUST be
+declared in the transaction's `account_changes` list via entry type `0x04` (whereas policy grants
+authorized via `0x03` config-change entries are already top-level envelope fields and need no `0x04`
+entry and carry zero signature bytes in `calls` calldata):
 
 ```
 rlp([
@@ -158,7 +160,7 @@ facts **statelessly** before executing any EVM code:
 
 1. `sender_auth`, if `repr == 0x01`: `(sender_scheme, sender_sig_hash, sender_actorId)`.
 2. `payer_auth`, if `repr == 0x01`: `(payer_scheme, payer_sig_hash, payer_actorId)`.
-3. Each `0x03` config-change entry whose `auth` has `repr == 0x01`: `(scheme, changesDigest, admin_actorId)`.
+3. Each `0x03` config-change entry whose `auth` has `repr == 0x01`: `(scheme, changesDigest(target, ...), admin_actorId)`, where `target = (account.length == 0) ? sender : address(account)` (the cryptographic fact MUST be present in `PROVEN_FACTS`; if `target`'s sequence or `ADMIN` authorization fails inline, that `0x03` entry skips per EIP-8130's try-apply rule).
 4. Each `0x04` entry: `(scheme_auth, msg_hash, actorId)`.
 
 #### Intrinsic Gas
