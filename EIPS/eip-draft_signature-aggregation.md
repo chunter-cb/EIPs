@@ -87,7 +87,7 @@ Because `SCHEME_AUTH` implements both `0x00` and `0x01` under the same authentic
 
 #### Top-Level Envelope Extraction (`extract_auth_signatures`)
 
-In the AA Transaction Type proposal (`AA_TX_TYPE`), `account_changes` is hashed inside `sender_sig_hash` and `payer_sig_hash` while `sender_auth` and `payer_auth` sit outside both digests (and outside `tx_hash`). Every account is named in the transaction bytes: `sender` is always a 20-byte address, and an open payer's address is the first 20 bytes of `payer_auth`. Top-level canonical authorizations — including `ThresholdAuthenticator` and `DelegateAuthenticator` with `0x01` leaves — are therefore extracted **directly from `sender_auth`, `payer_auth`, and `0x03` config-change `auth`**, requiring **zero `0x04` entries** and avoiding any `sig_hash` circularity.
+In the AA Transaction Type proposal (`AA_TX_TYPE`), `account_changes` is hashed inside `sender_sig_hash` and `payer_sig_hash` while `sender_auth` and `payer_auth` sit outside both digests (and outside `tx_hash`). Every account is named in the transaction bytes: `sender` is always a 20-byte address, and any explicit `payer` is a 20-byte address. Top-level canonical authorizations — including `ThresholdAuthenticator` and `DelegateAuthenticator` with `0x01` leaves — are therefore extracted **directly from `sender_auth`, `payer_auth`, and `0x03` config-change `auth`**, requiring **zero `0x04` entries** and avoiding any `sig_hash` circularity.
 
 Given a named authorization `auth = authenticator (20) ‖ data` over a known 32-byte `outer_hash`, `extract_auth_signatures(authenticator, data, outer_hash)` is defined statically (bounded by EIP-8130's depth-2 composition rules):
 
@@ -127,7 +127,7 @@ rlp([
 From any `tx_payload`, a node extracts the transaction's ordered dependency list `tx_deps_raw` **statelessly** before executing any EVM code or recovering any signature:
 
 1. **`sender_auth`:** with `sender_auth = authenticator (20) ‖ data`, append `extract_auth_signatures(authenticator, data, sender_sig_hash)`.
-2. **`payer_auth` (when `payer` is non-empty):** let `auth = payer_auth` for a bound payer (`payer` is a 20-byte address) and `auth = payer_auth[20:]` for an open payer (`payer == 0x00`, where `payer_auth[0:20]` is `payer_address`). With `auth = authenticator (20) ‖ data`, append `extract_auth_signatures(authenticator, data, payer_sig_hash)`, where `payer_sig_hash` commits to `resolved_payer` per `AA_TX_TYPE`.
+2. **`payer_auth` (when `payer` is a 20-byte address):** with `payer_auth = authenticator (20) ‖ data`, append `extract_auth_signatures(authenticator, data, payer_sig_hash)`.
 3. **Each `0x03` config-change entry:** let `chain_id_for_digest = (channel == 0) ? 0 : block.chainid`, compute `digest = changesDigestForChain(sender, chain_id_for_digest, sequence, updates)`, and append `extract_auth_signatures(auth_authenticator, auth_data, digest)`.
    - Static encoding validity of `0x01` references in `0x03.auth` and membership of their extracted signatures in `PROVEN_SIGNATURES` are **transaction-validity requirements** (never skipped). If static extraction and `PROVEN_SIGNATURES` verification succeed, dynamic state checks (`sequence == current`, counter non-saturation, live `CONFIG` scope/expiry on `sender`) still follow EIP-8130's **try-apply** skip rule.
 4. **Each `0x04` entry:** resolve `msg_ref` to `msg_hash` and append `(scheme_auth, msg_hash, actorId)`.
