@@ -81,7 +81,7 @@ A **proven signature** is a tuple `(scheme_auth, msg_hash, actorId)` attesting t
 
 Because `SCHEME_AUTH` implements both `0x00` and `0x01` under the same authenticator address and `actorId`, **`Keystore.sol`, `ThresholdAuthenticator.sol`, and `DelegateAuthenticator.sol` require zero changes**. An account registers `(actorId, SCHEME_AUTH, expiry, scope)` once and uses the same actor across standalone inline transactions, STARK-aggregated transactions, FOCIL fallback blocks, `0x03` config changes, `DelegateAuthenticator`, and `ThresholdAuthenticator`.
 
-**Authorization is never aggregated.** The `_actors[actorId][account]` lookup, fail-closed `scope` check (`CONFIG`, `OPERATOR`, `PAYER`, `POLICY`), `expiry`, revocation, `FLAG_DEFAULT_EOA_REVOKED`, and nonce always execute inline at the transaction's exact position in the block. The block proof is an order-independent set of proven signatures; an actor revoked earlier in the same block still fails at its position even though its signature was proven.
+**Authorization is never aggregated.** The `_actors[actorId][account]` lookup, fail-closed `scope` check (`CONFIG`, `OPERATOR`, `PAYER`), `expiry`, revocation, `FLAG_DEFAULT_EOA_REVOKED`, and nonce always execute inline at the transaction's exact position in the block. The block proof is an order-independent set of proven signatures; an actor revoked earlier in the same block still fails at its position even though its signature was proven.
 
 ### Top-Level Composite Extraction, Dependency Entry (`0x04`), and Signature Extraction
 
@@ -118,7 +118,7 @@ rlp([
   - `msg_ref == 0x01` (`MSG_REF_SENDER_SIG_HASH`): resolves to `sender_sig_hash`.
   - `msg_ref == 0x02` (`MSG_REF_PAYER_SIG_HASH`, valid only when `payer` is non-empty): resolves to `payer_sig_hash`.
   - Any other `msg_ref` byte string invalidates the transaction. The 1-byte sentinels allow custom validation-time contract authenticators on Full-AA chains to bind `0x01` PQ signatures to `sender_sig_hash` or `payer_sig_hash` without hashing those digests into `account_changes`.
-- Policy grants authorized via `0x03` config-change entries are top-level envelope fields and need no `0x04` entry and carry zero signature bytes in `calls` calldata.
+- Policy grants for external callers are installed by a call from the account and executed by the caller with zero signature bytes in `calls` calldata, so they need no `0x04` entry.
 - Because `account_changes` is inside `sender_sig_hash` and `payer_sig_hash`, declared dependencies are **immutable and non-malleable** with zero elision rules, and **heterogeneous senders** (e.g., a secp256k1 EOA submitting a PQ user's `Permit`) are supported natively.
 - At most `MAX_DEPS_PER_TX` entries of type `0x04` are permitted per transaction. Each entry MUST name a canonical PQ `SCHEME_AUTH` and a non-zero `actorId`.
 
@@ -128,8 +128,8 @@ From any `tx_payload`, a node extracts the transaction's ordered dependency list
 
 1. **`sender_auth`:** with `sender_auth = authenticator (20) ‖ data`, append `extract_auth_signatures(authenticator, data, sender_sig_hash)`.
 2. **`payer_auth` (when `payer` is non-empty):** let `auth = payer_auth` for a bound payer (`payer` is a 20-byte address) and `auth = payer_auth[20:]` for an open payer (`payer == 0x00`, where `payer_auth[0:20]` is `payer_address`). With `auth = authenticator (20) ‖ data`, append `extract_auth_signatures(authenticator, data, payer_sig_hash)`, where `payer_sig_hash` commits to `resolved_payer` per `AA_TX_TYPE`.
-3. **Each `0x03` config-change entry:** let `target = (account.length == 0) ? sender : address(account)` and `chain_id_for_digest = (channel == 0) ? 0 : block.chainid`, compute `digest = changesDigestForChain(target, chain_id_for_digest, sequence, updates)`, and append `extract_auth_signatures(auth_authenticator, auth_data, digest)`.
-   - Static encoding validity of `0x01` references in `0x03.auth` and membership of their extracted signatures in `PROVEN_SIGNATURES` are **transaction-validity requirements** (never skipped). If static extraction and `PROVEN_SIGNATURES` verification succeed, dynamic state checks (`sequence == current`, counter non-saturation, live `CONFIG` scope/expiry on `target`) still follow EIP-8130's **try-apply** skip rule.
+3. **Each `0x03` config-change entry:** let `chain_id_for_digest = (channel == 0) ? 0 : block.chainid`, compute `digest = changesDigestForChain(sender, chain_id_for_digest, sequence, updates)`, and append `extract_auth_signatures(auth_authenticator, auth_data, digest)`.
+   - Static encoding validity of `0x01` references in `0x03.auth` and membership of their extracted signatures in `PROVEN_SIGNATURES` are **transaction-validity requirements** (never skipped). If static extraction and `PROVEN_SIGNATURES` verification succeed, dynamic state checks (`sequence == current`, counter non-saturation, live `CONFIG` scope/expiry on `sender`) still follow EIP-8130's **try-apply** skip rule.
 4. **Each `0x04` entry:** resolve `msg_ref` to `msg_hash` and append `(scheme_auth, msg_hash, actorId)`.
 
 Let `required_signatures(tx) = deduplicate_and_sort(tx_deps_raw)` be the canonically sorted (lexicographically by `scheme_auth ‖ msg_hash ‖ actorId`), deduplicated list of proven signatures required by `tx`, and let `TX_DEPS(tx)` be `tx_deps_raw` deduplicated in first-seen extraction order.
