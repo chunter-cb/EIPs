@@ -36,6 +36,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 | Name | Value |
 | --- | --- |
 | `INLINE` / `AGGREGATED` | `0x00` / `0x01` (representation byte) |
+| `AGGREGATED_SIGNATURE_TYPEHASH` | `keccak256("AggregatedSignature(bytes32 hash)")` |
 | `DEP_ENTRY_TYPE` | `0x04` (`account_changes` dependency declaration entry) |
 | `MSG_REF_SENDER_SIG_HASH` / `MSG_REF_PAYER_SIG_HASH` | `0x01` / `0x02` (1-byte `msg_ref` sentinels in `0x04`) |
 | `<SCHEME>_INLINE_COST` | TBD per scheme (benchmark-backed; see EIP-8355 and EIP-8288) |
@@ -45,6 +46,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 | `MAX_DEPS_PER_TX` / `MAX_DEPS_PER_WRAPPER` | TBD |
 | `MAX_EXTRA_BLOCK_SIGNATURES` | TBD (caps unused proven signatures from partially invalidated mempool chunks) |
 | `MAX_PQ_BLOCK_WITNESS_BYTES` | TBD (caps serialized `pq_block_witness` byte size) |
+| `MAX_FALLBACK_VERIFICATION_GAS` | TBD (per-block budget for inline fallback verification; see [Block Validity](#block-encoding-header-commitments-and-block-validity)) |
 | `MIN_EPOCHS_FOR_PQ_WITNESS` | TBD (minimum retention window before optional `pq_block_witness` pruning) |
 | `AGGREGATION_VK_REGISTRY` | TBD (per-scheme 32-byte verification-key commitments) |
 
@@ -71,12 +73,21 @@ auth =
 
 In both representations, `actorId = keccak256(SCHEME_AUTH ‖ pubkey)`.
 
-A **proven signature** is a tuple `(scheme_auth, msg_hash, actorId)` attesting that the key behind `actorId` signed `msg_hash` under `scheme_auth`: a verified signature with its public key and signature bytes removed. It is exactly what `SCHEME_AUTH.authenticate` would establish from the inline form, and it carries no authority; registration, scope, and expiry are always resolved by the Keystore.
+The two representations sign different messages over the same 32-byte `hash`:
+
+```
+inline message     = hash
+aggregated message = aggregatedDigest(hash) = keccak256(AGGREGATED_SIGNATURE_TYPEHASH ‖ hash)
+```
+
+A signer therefore commits to its representation. An aggregated signature taken from `pq_witness` does not verify as an inline signature, and an inline signature does not satisfy an aggregated reference, so no third party can convert one representation into the other.
+
+A **proven signature** is a tuple `(scheme_auth, msg_hash, actorId)` attesting that the key behind `actorId` signed `aggregatedDigest(msg_hash)` under `scheme_auth`: a verified aggregated signature with its public key and signature bytes removed. It carries no authority; registration, scope, and expiry are always resolved by the Keystore.
 
 `SCHEME_AUTH.authenticate(bytes32 hash, bytes calldata data)`:
 
 - **`data[0] == 0x00` (`INLINE`):** require `data.length == 1 + PK_LEN + SIG_LEN`, verify natively per the scheme's specification over the 32-byte `hash` (domain separation is provided by EIP-8130's typed digests, `replaySafeHash`, and AA transaction signature hashes), and return `keccak256(address(this) ‖ pubkey)` (or `bytes32(0)` on verification failure). Self-contained and valid on any chain or block without a witness wrapper or proof system.
-- **`data[0] == 0x01` (`AGGREGATED`):** require `data.length == 33` and `actorId != bytes32(0)` (rejecting trailing bytes to prevent encoding malleability), extract `actorId = bytes32(data[1:33])`, verify that `(address(this), hash, actorId)` is proven — natively against `PROVEN_SIGNATURES` or via `TX_CONTEXT.isSignatureProven(address(this), hash, actorId)` — and return `actorId` if proven, else `bytes32(0)`.
+- **`data[0] == 0x01` (`AGGREGATED`):** require `data.length == 33` and `actorId != bytes32(0)` (rejecting trailing bytes to prevent encoding malleability), extract `actorId = bytes32(data[1:33])`, and return `actorId` if `(address(this), hash, actorId)` is in the executing transaction's `TX_DEPS(tx)`, else `bytes32(0)`. Clients MAY resolve this natively or through `TX_CONTEXT.isSignatureProven(address(this), hash, actorId)`; either way the lookup is scoped to `TX_DEPS(tx)`. A signature proven elsewhere in the block (in `PROVEN_SIGNATURES` for another transaction) MUST NOT satisfy it, so a transaction's execution never depends on which other transactions share its block.
 - Any other leading byte or length MUST revert / return `bytes32(0)`.
 
 Because `SCHEME_AUTH` implements both `0x00` and `0x01` under the same authenticator address and `actorId`, **`Keystore.sol`, `ThresholdAuthenticator.sol`, and `DelegateAuthenticator.sol` require zero changes**. An account registers `(actorId, SCHEME_AUTH, expiry, scope)` once and uses the same actor across standalone inline transactions, STARK-aggregated transactions, FOCIL fallback blocks, `0x03` config changes, `DelegateAuthenticator`, and `ThresholdAuthenticator`.
@@ -128,7 +139,7 @@ From any `tx_payload`, a node extracts the transaction's ordered dependency list
 
 1. **`sender_auth`:** with `sender_auth = authenticator (20) ‖ data`, append `extract_auth_signatures(authenticator, data, sender_sig_hash)`.
 2. **`payer_auth` (when `payer` is a 20-byte address):** with `payer_auth = authenticator (20) ‖ data`, append `extract_auth_signatures(authenticator, data, payer_sig_hash)`.
-3. **Each `0x03` config-change entry:** let `chain_id_for_digest = (channel == 0) ? 0 : block.chainid`, compute `digest = changesDigestForChain(sender, chain_id_for_digest, sequence, updates)`, and append `extract_auth_signatures(auth_authenticator, auth_data, digest)`.
+3. **Each `0x03` config-change entry:** let `chain_id_for_digest = (channel == 0) ? block.chainid : 0` (EIP-8130: `0 = Local` binds `block.chainid`, `1 = Multichain` binds `0`), compute `digest = changesDigestForChain(sender, chain_id_for_digest, sequence, updates)`, and append `extract_auth_signatures(auth_authenticator, auth_data, digest)`. This MUST be the same digest EIP-8130's try-apply computes, otherwise an aggregated `0x03` would be proven over one digest and authenticated over another, and silently skipped. Because a `Multichain` digest is chain-independent, its witness entry and proven signature are reusable on every chain that replays the batch.
    - Static encoding validity of `0x01` references in `0x03.auth` and membership of their extracted signatures in `PROVEN_SIGNATURES` are **transaction-validity requirements** (never skipped). If static extraction and `PROVEN_SIGNATURES` verification succeed, dynamic state checks (`sequence == current`, counter non-saturation, live `CONFIG` scope/expiry on `sender`) still follow EIP-8130's **try-apply** skip rule.
 4. **Each `0x04` entry:** resolve `msg_ref` to `msg_hash` and append `(scheme_auth, msg_hash, actorId)`.
 
@@ -136,9 +147,15 @@ Let `required_signatures(tx) = deduplicate_and_sort(tx_deps_raw)` be the canonic
 
 #### Intrinsic Gas
 
-- Each `0x01` signature extracted from `sender_auth`, `payer_auth`, or `0x03` config-change `auth` (including each `0x01` PQ leaf extracted from `ThresholdAuthenticator` or `DelegateAuthenticator`) is charged `<SCHEME>_AGG_COST` in `tx_payload` intrinsic gas (deterministic regardless of whether the builder satisfies it via STARK or inline fallback).
+Each `0x01` signature (including each `0x01` PQ leaf extracted from `ThresholdAuthenticator` or `DelegateAuthenticator`) is charged `<SCHEME>_AGG_COST`, and each `0x00` (`INLINE`) auth or composite leaf `<SCHEME>_INLINE_COST`, to the party that chose it, following the AA Transaction Type's split between sender-intrinsic gas and `payer_auth_cost`:
+
+- Signatures from `sender_auth` and `0x03` config-change `auth` are charged to sender-intrinsic gas (inside `gas_limit`).
+- Signatures from `payer_auth` are charged to `payer_auth_cost` (outside `gas_limit`, bounded by `MAX_AUTHENTICATION_GAS`). The payer chooses `payer_auth` after the sender has signed `gas_limit`, so no part of the payer's authentication may draw from the sender's budget.
 - Each `0x04` entry adds `DEP_INTRINSIC_GAS + <SCHEME>_AGG_COST` to sender-intrinsic gas (inside `gas_limit`, paid even if call execution reverts).
-- Each `0x00` (`INLINE`) auth or composite leaf is charged `<SCHEME>_INLINE_COST` as usual.
+
+Charges are deterministic regardless of whether the builder satisfies a signature via STARK or inline fallback.
+
+**Inline payer bound.** The AA Transaction Type meters `payer_auth` bytes at `10` gas per token, so an inline PQ `payer_auth` costs at least `<SCHEME>_INLINE_COST + 10 × tokens(SCHEME_AUTH ‖ 0x00 ‖ pubkey ‖ signature)`. That is roughly 150,000 gas for `ML_DSA_44_AUTH`, 210,000 for `ML_DSA_65_AUTH`, 290,000 for `ML_DSA_87_AUTH`, and 310,000 for `LEANSPHINCS_AUTH` before `<SCHEME>_INLINE_COST`, all above the suggested `MAX_AUTHENTICATION_GAS` of 100,000. A chain that supports inline PQ payers MUST set `MAX_AUTHENTICATION_GAS` at or above this bound for each such scheme; otherwise inline `payer_auth` is invalid for that scheme and payers use `0x01`, which costs `<SCHEME>_AGG_COST` plus 53 metered bytes.
 
 #### Transaction Context Surface and Simulation
 
@@ -152,7 +169,7 @@ function dependencyAt(uint256 i) external view returns (address authenticator, b
 
 - **Validation and execution availability:** Before transaction validation begins, the client populates `TX_CONTEXT` with `TX_DEPS(tx)` (once verified against `PROVEN_SIGNATURES`), and clears `TX_CONTEXT` when the transaction finishes. `isSignatureProven`, `dependencyCount`, and `dependencyAt` MUST be callable during **both** validation (supporting contract-executed `ThresholdAuthenticator`, `DelegateAuthenticator`, and custom authenticators on Full-AA chains) and call execution.
 - `isSignatureProven` costs `IS_DEP_PROVEN_COST` (warm-`SLOAD`-equivalent) and returns `true` **iff** `(authenticator, hash, actorId)` is in **`TX_DEPS(tx)`** (strictly scoped to the current transaction to prevent cross-transaction freeloading).
-- **Zero-change ERC-1271:** a token calling `account.isValidSignature(hash, sig)` carries a compact 54-byte signature (`sigType(1) ‖ SCHEME_AUTH(20) ‖ 0x01(1) ‖ actorId(32)`), or an aggregated `ThresholdAuthenticator` / `DelegateAuthenticator` blob. `Keystore.validateSignature` computes `digest = replaySafeHash(account, chainId, hash)` and invokes `authenticate(digest, data)`, which queries `TX_CONTEXT.isSignatureProven`, after which Keystore enforces live `_actors`, `expiry`, and `Scopes.isOperator(scope)`. Authorization for a dependency's signer is checked at *use*, never at declaration.
+- **Zero-change ERC-1271:** a token calling `account.isValidSignature(hash, sig)` carries a compact 54-byte signature (`sigType(1) ‖ SCHEME_AUTH(20) ‖ 0x01(1) ‖ actorId(32)`), or an aggregated `ThresholdAuthenticator` / `DelegateAuthenticator` blob. The signer signs `aggregatedDigest(replaySafeHash(account, chainId, hash))` and the submitting transaction declares `(SCHEME_AUTH, replaySafeHash(account, chainId, hash), actorId)` in a `0x04` entry. `Keystore.validateSignature` computes `digest = replaySafeHash(account, chainId, hash)` and invokes `authenticate(digest, data)`, which queries `TX_CONTEXT.isSignatureProven`, after which Keystore enforces live `_actors`, `expiry`, and `Scopes.isOperator(scope)`. Authorization for a dependency's signer is checked at *use*, never at declaration.
 - **RPC simulation (`eth_call`, `eth_estimateGas`):** When simulating an unwrapped `tx_payload` without `pq_witness`, RPC nodes SHOULD populate `TX_DEPS(tx)` directly from `required_signatures(tx)` so wallets can estimate gas and simulate `0x01` transactions prior to signing.
 
 ### Transaction Encoding, `tx_hash`, and Network Wrapper
@@ -176,7 +193,7 @@ Mirroring EIP-4844, an aggregatable transaction has an **immutable canonical blo
      AA_TX_TYPE ‖ rlp([ tx_payload, pq_witness ])
      pq_witness = [ [scheme_auth, msg_hash, pubkey, signature], ... ]
      ```
-   - **Strict 1-to-1 witness matching:** `pq_witness` MUST have exact length `len(required_signatures(tx))` in canonical sorted order (`(scheme_auth_i, msg_hash_i, keccak256(scheme_auth_i ‖ pubkey_i)) == required_signatures(tx)[i]`), with zero duplicate or unreferenced entries, and every `(pubkey_i, signature_i)` MUST pass native scheme verification over `msg_hash_i` before inline Keystore validation runs.
+   - **Strict 1-to-1 witness matching:** `pq_witness` MUST have exact length `len(required_signatures(tx))` in canonical sorted order (`(scheme_auth_i, msg_hash_i, keccak256(scheme_auth_i ‖ pubkey_i)) == required_signatures(tx)[i]`), with zero duplicate or unreferenced entries, and every `(pubkey_i, signature_i)` MUST pass native scheme verification over `aggregatedDigest(msg_hash_i)` before inline Keystore validation runs.
 
 ### Mempool Chunk Aggregation and Propagation
 
@@ -206,7 +223,7 @@ Commitments in `BlockHeader` bind the exact witness to the block hash (preventin
 
 Where `block_stark_proof` (if non-empty) carries:
 
-- one recursive STARK whose public inputs commit to a **deduplicated, canonically ordered** set of `(scheme_auth, msg_hash, actorId)` proven signatures via `block_deps_hash`;
+- one recursive STARK whose public inputs commit to a **deduplicated, canonically ordered** set of `(scheme_auth, msg_hash, actorId)` proven signatures via `block_deps_hash`, each proving a valid signature over `aggregatedDigest(msg_hash)`;
 - a `depth_counter` public input bounding recursion (decremented at each recursive step, base cases valid at `0`, aggregators set `max(children) + 1`);
 - per-scheme verification keys referenced as 32-byte commitments in `AGGREGATION_VK_REGISTRY`, with verifier data supplied as witness.
 
@@ -214,18 +231,20 @@ Block validation constructs the unified set `PROVEN_SIGNATURES`:
 
 1. Verify `proven_signatures_hash` and `pq_witness_hash` against `required_signatures(block)` and `pq_block_witness`, and require `len(rlp(pq_block_witness)) <= MAX_PQ_BLOCK_WITNESS_BYTES`.
 2. Verify `block_stark_proof` (if non-empty) and add all signatures committed in `block_deps_hash` to `PROVEN_SIGNATURES`.
-3. Require `inline_fallback_sigs` to be canonically sorted and deduplicated by `(scheme_auth, msg_hash, actorId)`; for each `[scheme_auth, msg_hash, pubkey, signature]`, verify the native scheme signature over `msg_hash` and add `(scheme_auth, msg_hash, keccak256(scheme_auth ‖ pubkey))` to `PROVEN_SIGNATURES`.
+3. Require `inline_fallback_sigs` to be canonically sorted and deduplicated by `(scheme_auth, msg_hash, actorId)`; for each `[scheme_auth, msg_hash, pubkey, signature]`, verify the native scheme signature over `aggregatedDigest(msg_hash)` and add `(scheme_auth, msg_hash, keccak256(scheme_auth ‖ pubkey))` to `PROVEN_SIGNATURES`.
 4. Require every signature in `required_signatures(block)` to be present in `PROVEN_SIGNATURES`.
 5. **Bloat bounds:**
    - Every tuple in `inline_fallback_sigs` MUST be in `required_signatures(block)` and MUST NOT duplicate a signature already proven by `block_stark_proof`.
    - The number of signatures in `block_stark_proof` not in `required_signatures(block)` (left over from partially invalidated mempool chunks) MUST NOT exceed `MAX_EXTRA_BLOCK_SIGNATURES`.
-6. **Inline fallback gas accounting:** Each tuple in `inline_fallback_sigs` consumes `(<SCHEME>_INLINE_COST - <SCHEME>_AGG_COST)` as **uncharged block gas** counted strictly against `block.gas_limit`. The transaction sender still pays only `<SCHEME>_AGG_COST`, giving builders a direct economic incentive to aggregate while bounding worst-case block verification latency alongside `MAX_PQ_BLOCK_WITNESS_BYTES`.
+6. **Inline fallback verification budget:** Each tuple in `inline_fallback_sigs` consumes `(<SCHEME>_INLINE_COST - <SCHEME>_AGG_COST)` of **fallback verification gas**, and the block total MUST NOT exceed `MAX_FALLBACK_VERIFICATION_GAS`. Fallback verification gas is uncharged (the sender still pays only `<SCHEME>_AGG_COST`) and separate from block gas: it does not count against `block.gas_limit`, toward `gas_used` for the base fee update, or toward the remaining gas FOCIL uses to excuse an omitted inclusion-list transaction. A builder's choice between `block_stark_proof` and `inline_fallback_sigs` therefore never changes the block's gas, its base fee, or its inclusion-list obligations, while worst-case verification stays bounded by `block.gas_limit`, `MAX_FALLBACK_VERIFICATION_GAS`, and `MAX_PQ_BLOCK_WITNESS_BYTES`.
 
 ### FOCIL
 
 An inclusion-list entry for an aggregatable transaction carries `[tx_payload, pq_witness]` with raw signatures (or a standalone 1-tx proof) — never a multi-tx chunk that cannot be split — and counts toward IL size.
 
-A builder facing an IL-forced aggregatable transaction MUST include `tx_payload` **verbatim** (byte-for-byte, including `sender_auth` and `payer_auth`, which `tx_hash` does not cover) and MAY satisfy its signatures in **either** `block_stark_proof` **or** `inline_fallback_sigs` (absorbing the uncharged block-gas delta). Because the raw signature travels in the IL entry, **an IL entry is always satisfiable regardless of prover availability** — censorship resistance never depends on the proof system being live, and fallback never alters `tx_hash`.
+A builder facing an IL-forced aggregatable transaction MUST include `tx_payload` **verbatim** (byte-for-byte, including `sender_auth` and `payer_auth`, which `tx_hash` does not cover) and MAY satisfy its signatures in **either** `block_stark_proof` **or** `inline_fallback_sigs`. Because the raw signature travels in the IL entry, **an IL entry is always satisfiable regardless of prover availability** — censorship resistance never depends on the proof system being live, and fallback never alters `tx_hash`.
+
+The FOCIL remaining-gas check excludes fallback verification gas, so falling back cannot make a block "full" for the purpose of omitting an IL transaction. `MAX_FALLBACK_VERIFICATION_GAS` MUST be at least the fallback cost of every signature that one slot's inclusion lists can carry, so a builder without a prover can always satisfy every IL. Exhausting the fallback budget on non-IL transactions is not a valid reason to omit an IL transaction; the builder must prove or drop those transactions instead.
 
 ### Sequencing
 
@@ -256,9 +275,11 @@ No changes to `Keystore.sol`, canonical non-PQ authenticators, `ThresholdAuthent
 
 **Proof soundness and witness binding.** Soundness of `block_stark_proof` is consensus-critical; `AGGREGATION_VK_REGISTRY` entries are 32-byte commitments and verifier data is witness-checked. Committing both `proven_signatures_hash` and `pq_witness_hash` in `BlockHeader` prevents p2p peers from swapping or malleating `pq_block_witness` for a given block hash.
 
-**Encoding non-malleability.** `sender_auth` and `payer_auth` sit outside both signature hashes and outside `tx_hash`, so a third party relaying a transaction could otherwise pad them without changing `tx_hash`, inflating the metered authentication bytes the sender or payer pays for and producing distinct block encodings of one transaction. `0x01` `SCHEME_AUTH` data MUST therefore be strictly 33 bytes (`0x01 ‖ actorId`), `DelegateAuthenticator` wrapping a `0x01` leaf MUST have exact length, and any `ThresholdAuthenticator` blob carrying a `0x01` leaf MUST satisfy `data == abi.encode(config, approvals)` byte-for-byte.
+**Encoding non-malleability.** `sender_auth` and `payer_auth` sit outside both signature hashes and outside `tx_hash`, so a third party relaying a transaction could otherwise pad them without changing `tx_hash`, inflating the metered authentication bytes the sender or payer pays for and producing distinct block encodings of one transaction. `0x01` `SCHEME_AUTH` data MUST therefore be strictly 33 bytes (`0x01 ‖ actorId`), `DelegateAuthenticator` wrapping a `0x01` leaf MUST have exact length, and any `ThresholdAuthenticator` blob carrying a `0x01` leaf MUST satisfy `data == abi.encode(config, approvals)` byte-for-byte. The same reasoning requires the two representations to sign different messages: if an aggregated signature also verified inline, anyone holding `pq_witness` could rewrite `0x01 ‖ actorId` into `0x00 ‖ pubkey ‖ signature`, keeping `tx_hash` while changing the block encoding and raising the sender's gas from `<SCHEME>_AGG_COST` to `<SCHEME>_INLINE_COST` plus several kilobytes of metered bytes, enough to push a tight `gas_limit` over. Signing `aggregatedDigest(hash)` for `0x01` and `hash` for `0x00` makes each representation unforgeable from the other.
 
-**Cross-tx freeloading and witness/dependency DoS.** `isSignatureProven` MUST return `true` only for signatures in the executing transaction's own `TX_DEPS(tx)`. `pq_witness` MUST match `required_signatures(tx)` 1-to-1 with no duplicate or unused tuples. Unreferenced STARK signatures from partially invalidated mempool chunks are capped by `MAX_EXTRA_BLOCK_SIGNATURES`, dead or duplicate entries in `inline_fallback_sigs` are forbidden, and `MAX_PQ_BLOCK_WITNESS_BYTES` plus uncharged fallback block gas `(<SCHEME>_INLINE_COST - <SCHEME>_AGG_COST)` bound both block size and worst-case verification CPU time.
+**Fallback and inclusion lists.** If fallback verification gas counted against `block.gas_limit`, a builder holding a valid STARK could include the same transactions with `inline_fallback_sigs` instead, consume the block's remaining gas for free, and omit an IL transaction as not fitting. Keeping fallback verification gas in its own budget, excluded from base fee accounting and the FOCIL remaining-gas check, removes that lever.
+
+**Cross-tx freeloading and witness/dependency DoS.** `isSignatureProven` MUST return `true` only for signatures in the executing transaction's own `TX_DEPS(tx)`. `pq_witness` MUST match `required_signatures(tx)` 1-to-1 with no duplicate or unused tuples. Unreferenced STARK signatures from partially invalidated mempool chunks are capped by `MAX_EXTRA_BLOCK_SIGNATURES`, dead or duplicate entries in `inline_fallback_sigs` are forbidden, and `MAX_PQ_BLOCK_WITNESS_BYTES` plus `MAX_FALLBACK_VERIFICATION_GAS` bound both block size and worst-case verification CPU time.
 
 **`leanSPHINCS` invocation bound for high-volume signers.** `leanSPHINCS` keys are parameterized for at most `2^30` distinct messages per key (each message randomly selects FORS leaves). While ordinary user accounts never approach `2^30` signatures, high-volume payers using `PAYER` actors under `LEANSPHINCS_AUTH` MUST track signature volume and rotate to a fresh `PAYER` actor in the Keystore well before `2^30` distinct sponsored transactions (or use `ML_DSA_*_AUTH` / `SLH-DSA`, which have no `2^30` bound).
 
