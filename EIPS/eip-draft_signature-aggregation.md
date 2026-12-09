@@ -46,6 +46,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 | `MAX_DEPS_PER_TX` / `MAX_DEPS_PER_WRAPPER` | TBD |
 | `MAX_PQ_BLOCK_WITNESS_BYTES` | TBD (caps serialized `pq_block_witness` byte size) |
 | `MAX_FALLBACK_VERIFICATION_GAS` | TBD (per-block budget for inline fallback verification; see [Block Validity](#block-encoding-header-commitments-and-block-validity)) |
+| `MAX_EXTRA_BLOCK_DEPENDENCIES` | TBD (caps `block_stark_extras`, the unused dependencies a reused chunk proof may carry) |
 | `MIN_EPOCHS_FOR_PQ_WITNESS` | TBD (minimum retention window before optional `pq_block_witness` pruning) |
 | `AGGREGATION_VK_REGISTRY` | TBD (see [Dependencies](#dependencies)) |
 
@@ -230,7 +231,7 @@ Mirroring EIP-4844, an aggregatable transaction has an **immutable canonical blo
 
 (Per EIP-8288, adopted.) Aggregatable transactions enter the mempool as `[tx_payload, pq_witness]`. Mempool aggregators MAY batch pending transactions and fold their dependency witnesses into a single recursive STARK chunk covering the canonically sorted, deduplicated union of their `required_dependencies(tx)` (bounded by `MAX_DEPS_PER_WRAPPER`), gossiping `[[tx_payload_1..k], deps, chunk_stark]` (or `[tx_hash_1..k, deps, chunk_stark]`) after verifying `chunk_stark` against `get_deps_hash(deps)`, as in EIP-8288's mode-1 wrapper.
 
-Because a STARK proves only **stateless dependencies** — not nonces, balances, or Keystore state — if one transaction in a chunk is later invalidated (e.g., by a nonce conflict or actor revocation), the chunk proof remains valid for all other transactions in the chunk, and a later recursion step drops the invalidated transaction's dependencies through EIP-8288's `discards`.
+Because a STARK proves only **stateless dependencies** — not nonces, balances, or Keystore state — if one transaction in a chunk is later invalidated (e.g., by a nonce conflict or actor revocation), the chunk proof remains valid for all other transactions in the chunk. A builder may use it as-is, listing the invalidated transaction's dependencies in `block_stark_extras`, or drop them with a recursion step through EIP-8288's `discards`.
 
 ### Block Encoding, Header Commitments, and Block Validity
 
@@ -241,6 +242,7 @@ Let `required_dependencies(block)` be the canonically sorted, deduplicated union
 ```
 pq_block_witness = [
   block_stark_proof,      // empty bytes when unused, else EIP-8288 recursive STARK proof bytes
+  block_stark_extras,     // canonically sorted triples proven by block_stark_proof but required by no transaction
   inline_fallback_sigs    // canonically sorted list of signature-scheme dependency witnesses
 ]
 ```
@@ -248,13 +250,13 @@ pq_block_witness = [
 The execution `BlockHeader` commits to two 32-byte fields:
 
 - `pq_dependencies_hash`: `bytes32(0)` if `required_dependencies(block)` is empty, else `keccak256(rlp(required_dependencies(block)))`.
-- `pq_witness_hash`: `bytes32(0)` if `required_dependencies(block)` is empty (in which case `pq_block_witness` MUST be `[0x, []]`), else `keccak256(rlp(pq_block_witness))`.
+- `pq_witness_hash`: `bytes32(0)` if `required_dependencies(block)` is empty (in which case `pq_block_witness` MUST be `[0x, [], []]`), else `keccak256(rlp(pq_block_witness))`.
 
 Commitments in `BlockHeader` bind the exact witness to the block hash (preventing p2p witness-swapping DoS) while keeping bulky proofs and fallback signatures in the body so nodes MAY prune `pq_block_witness` payloads older than `MIN_EPOCHS_FOR_PQ_WITNESS` (mirroring EIP-4844 blob pruning) without affecting `transactionsRoot` or historical header verification.
 
-Let `stark_dependencies(block)` be `required_dependencies(block)` minus the triples of `inline_fallback_sigs`, in canonical order. As in EIP-8288, `block_stark_proof` carries no dependency list: the verifier takes the list from the block, and aggregators use EIP-8288's `discards` to drop dependencies of transactions that were not included. `block_stark_proof` (if non-empty) is a recursive STARK with:
+Let `stark_dependencies(block)` be `required_dependencies(block)` minus the triples of `inline_fallback_sigs`, in canonical order, and let `stark_statement(block)` be the canonically sorted union of `stark_dependencies(block)` and `block_stark_extras`. As in EIP-8288, `block_stark_proof` carries no list of the dependencies it covers: the verifier computes them from the block. A builder reusing a chunk proof whose transactions did not all make it into the block lists the leftover triples in `block_stark_extras`, up to `MAX_EXTRA_BLOCK_DEPENDENCIES`; beyond that, it drops them with EIP-8288's `discards`. `block_stark_proof` (if non-empty) is a recursive STARK with:
 
-- public statement `block_deps_hash = get_deps_hash(stark_dependencies(block))`, computed by EIP-8288's `get_deps_hash`. Once more than one `scheme` is registered, `get_deps_hash` MUST include `scheme` in each hashed entry, so a dependency under one scheme can never stand in for the same `(data_hash, verification_key_hash)` under another;
+- public statement `block_deps_hash = get_deps_hash(stark_statement(block))`, computed by EIP-8288's `get_deps_hash`. Once more than one `scheme` is registered, `get_deps_hash` MUST include `scheme` in each hashed entry, so a dependency under one scheme can never stand in for the same `(data_hash, verification_key_hash)` under another;
 - a `depth_counter` public input bounding recursion (decremented at each recursive step, base cases valid at `0`, aggregators set `max(children) + 1`);
 - per-scheme verification keys referenced as 32-byte commitments in `AGGREGATION_VK_REGISTRY`, with verifier data supplied as witness.
 
@@ -262,8 +264,8 @@ Block validation:
 
 1. Verify `pq_dependencies_hash` and `pq_witness_hash` against `required_dependencies(block)` and `pq_block_witness`, and require `len(rlp(pq_block_witness)) <= MAX_PQ_BLOCK_WITNESS_BYTES`.
 2. Require `inline_fallback_sigs` to be canonically sorted and deduplicated, every entry's triple to be in `required_dependencies(block)` under a signature scheme, and every entry to be a valid dependency witness. Proof-scheme dependencies MUST NOT appear in `inline_fallback_sigs`.
-3. If `stark_dependencies(block)` is empty, require `block_stark_proof` to be empty. Otherwise verify `block_stark_proof` against `get_deps_hash(stark_dependencies(block))`.
-4. Every dependency in `required_dependencies(block)` is now proven, by exactly one of the two paths, and `TX_DEPS(tx)` may be populated for each transaction.
+3. Require `block_stark_extras` to be canonically sorted and deduplicated, to contain at most `MAX_EXTRA_BLOCK_DEPENDENCIES` triples, each under a scheme registered in `AGGREGATION_VK_REGISTRY`, and to share no triple with `required_dependencies(block)`. If `stark_dependencies(block)` is empty, require `block_stark_proof` and `block_stark_extras` to be empty. Otherwise verify `block_stark_proof` against `get_deps_hash(stark_statement(block))`.
+4. Every dependency in `required_dependencies(block)` is now proven, by exactly one of the two paths, and `TX_DEPS(tx)` may be populated for each transaction. Triples in `block_stark_extras` populate no `TX_DEPS` and satisfy nothing.
 5. **Inline fallback verification budget:** Each entry in `inline_fallback_sigs` consumes `(<SCHEME>_INLINE_COST - <SCHEME>_AGG_COST)` of **fallback verification gas**, and the block total MUST NOT exceed `MAX_FALLBACK_VERIFICATION_GAS`. Fallback verification gas is uncharged (the sender still pays only `<SCHEME>_AGG_COST`) and separate from block gas: it does not count against `block.gas_limit`, toward `gas_used` for the base fee update, or toward the remaining gas FOCIL uses to excuse an omitted inclusion-list transaction. A builder's choice between `block_stark_proof` and `inline_fallback_sigs` therefore never changes the block's gas, its base fee, or its inclusion-list obligations, while worst-case verification stays bounded by `block.gas_limit`, `MAX_FALLBACK_VERIFICATION_GAS`, and `MAX_PQ_BLOCK_WITNESS_BYTES`.
 
 ### FOCIL
@@ -289,7 +291,9 @@ This design supports clean phased rollout with zero user or Keystore migration:
 
 **Pairing lattice (`ML-DSA`) and stateless hash-based (`leanSPHINCS`) authenticators.** Lattice-based ML-DSA (FIPS 204, EIP-8355) provides NIST compliance, cloud KMS/HSM support, and fast verification, while `leanSPHINCS` (EIP-8288) relies solely on Keccak-256 hash security with 32-byte public keys and native Lean Ethereum STARK circuits. Supporting both behind the uniform `SCHEME_AUTH` interface hedges cryptographic family risk without favoring one ecosystem.
 
-**Dependencies are EIP-8288 triples.** Making every signature and every declared dependency the same `(scheme, data_hash, verification_key_hash)` triple means the block proof is EIP-8288's recursive STARK with no translation layer: validators compute `block_deps_hash` straight from the transactions, aggregators drop invalidated dependencies with EIP-8288's `discards`, and signatures and proofs share one aggregation pipeline. The `0x04` entry is then a superset of an EIP-8288 dependency frame, declared inside the signed `account_changes` instead of as a separate frame, and canonical authenticators need no account code to consume it.
+**Dependencies are EIP-8288 triples.** Making every signature and every declared dependency the same `(scheme, data_hash, verification_key_hash)` triple means the block proof is EIP-8288's recursive STARK with no translation layer: validators compute `block_deps_hash` straight from the transactions, and signatures and proofs share one aggregation pipeline. The `0x04` entry is then a superset of an EIP-8288 dependency frame, declared inside the signed `account_changes` instead of as a separate frame, and canonical authenticators need no account code to consume it.
+
+**Bounded extras instead of exact proofs or a full dependency list.** Requiring the block proof to cover exactly `stark_dependencies(block)` would force a recursion step whenever a single transaction drops out of a proven chunk, which is a common case at block-building time. Carrying the full list of proven dependencies instead would cost about 65 bytes per aggregated signature in every block. `block_stark_extras` carries only the leftovers, usually none, so a builder can reuse a mempool chunk proof unchanged, and `MAX_EXTRA_BLOCK_DEPENDENCIES` bounds how many unused statements, and their bytes, a block can carry. Triples required by a transaction are never extras, so each required dependency is proven by exactly one path.
 
 **`key_ref` instead of `actorId` in `0x01`.** A validator must rebuild every triple from the transaction bytes, and a leanSPHINCS triple contains the public key, which cannot be recovered from an `actorId`. Carrying a 32-byte key itself costs no extra bytes and lets EIP-8288's leanSPHINCS circuit run unchanged, without proving Keccak over `SCHEME_AUTH ‖ pubkey` inside the STARK. Keys longer than 32 bytes go through EIP-8288's hash-of-key transformation anyway, and choosing `actorId` as that hash keeps the reference identical to what the Keystore stores. `actorIdOf` maps both forms to the same `actorId` the inline representation returns.
 
@@ -317,7 +321,7 @@ No changes to `Keystore.sol`, canonical non-PQ authenticators, `ThresholdAuthent
 
 **Fallback and inclusion lists.** If fallback verification gas counted against `block.gas_limit`, a builder holding a valid STARK could include the same transactions with `inline_fallback_sigs` instead, consume the block's remaining gas for free, and omit an IL transaction as not fitting. Keeping fallback verification gas in its own budget, excluded from base fee accounting and the FOCIL remaining-gas check, removes that lever.
 
-**Cross-tx freeloading and witness/dependency DoS.** `isDependencyProven` and the `0x01` lookup MUST return `true` only for dependencies in the executing transaction's own `TX_DEPS(tx)`. `pq_witness` MUST match `required_dependencies(tx)` 1-to-1 with no duplicate or unused entries. `block_stark_proof` commits to exactly the dependencies not covered by fallback, so it can carry no dead dependencies; dead or duplicate entries in `inline_fallback_sigs` are forbidden; and `MAX_PQ_BLOCK_WITNESS_BYTES` plus `MAX_FALLBACK_VERIFICATION_GAS` bound both block size and worst-case verification CPU time.
+**Cross-tx freeloading and witness/dependency DoS.** `isDependencyProven` and the `0x01` lookup MUST return `true` only for dependencies in the executing transaction's own `TX_DEPS(tx)`. `pq_witness` MUST match `required_dependencies(tx)` 1-to-1 with no duplicate or unused entries. `block_stark_proof` commits to the dependencies not covered by fallback plus at most `MAX_EXTRA_BLOCK_DEPENDENCIES` listed extras, which satisfy nothing; dead or duplicate entries in `inline_fallback_sigs` are forbidden; and `MAX_PQ_BLOCK_WITNESS_BYTES` plus `MAX_FALLBACK_VERIFICATION_GAS` bound both block size and worst-case verification CPU time.
 
 **Scheme separation.** A triple's `scheme` decides which verifier proves it, so the hash a STARK commits to must include `scheme` once several schemes are registered; otherwise a dependency proven under a weak or permissive scheme could satisfy a lookup under another. `schemeOf` is one-to-one, so two `SCHEME_AUTH` contracts never share a signature `scheme`, and `actorIdOf` hashes the authenticator address, so equal `key_ref`s under different authenticators remain different actors.
 
