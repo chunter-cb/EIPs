@@ -48,7 +48,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 | `MAX_PQ_BLOCK_WITNESS_BYTES` | TBD (caps serialized `pq_block_witness` byte size) |
 | `MAX_FALLBACK_VERIFICATION_GAS` | TBD (per-block budget for inline fallback verification; see [Block Validity](#block-encoding-header-commitments-and-block-validity)) |
 | `MIN_EPOCHS_FOR_PQ_WITNESS` | TBD (minimum retention window before optional `pq_block_witness` pruning) |
-| `AGGREGATION_VK_REGISTRY` | TBD (per-scheme 32-byte verification-key commitments) |
+| `AGGREGATION_VK_REGISTRY` | TBD (per-scheme 32-byte verification-key commitments and EIP-8288 circuit `scheme` ids; `LEANSPHINCS_AUTH` maps to `LEANSPHINCS_SCHEME`) |
 
 ### Scheme Authenticators
 
@@ -59,7 +59,7 @@ Each supported post-quantum scheme is a canonical EIP-8130 authenticator coverin
 | `ML_DSA_44_AUTH` | Lattice (FIPS 204 ML-DSA-44, per EIP-8355) | `1,312` | `2,420` | Compressed `pk = (rho, t1)`, 32-byte `hash` as message, empty `ctx` |
 | `ML_DSA_65_AUTH` | Lattice (FIPS 204 ML-DSA-65, per EIP-8355) | `1,952` | `3,309` | NIST security level III |
 | `ML_DSA_87_AUTH` | Lattice (FIPS 204 ML-DSA-87, per EIP-8355) | `2,592` | `4,627` | NIST security level V |
-| `LEANSPHINCS_AUTH` | Hash-based (`leanSPHINCS`, per EIP-8288) | `32` | `7,740` | Stateless SPHINCS+ over Keccak-256; `pk = PK.seed (16) ‖ PK.root (16)` |
+| `LEANSPHINCS_AUTH` | Hash-based (`leanSPHINCS`, per EIP-8288) | `32` | `7,740` | Stateless SPHINCS+ over Keccak-256; `pk = root (16) ‖ public parameter (16)`, the EIP-8288 layout |
 
 Additional post-quantum schemes — such as [EIP-8052](./eip-8052.md) Falcon-512 (`PK_LEN = 896`, `SIG_LEN = 666`, for compact inline calldata) or NIST FIPS 205 `SLH-DSA-SHAKE-128s` (`PK_LEN = 32`, `SIG_LEN = 7,856`, for `2^64`-signature FIPS/HSM parity) — plug into the identical `SCHEME_AUTH` layout without altering `tx_payload`, `0x04`, or `pq_block_witness`.
 
@@ -197,7 +197,7 @@ Mirroring EIP-4844, an aggregatable transaction has an **immutable canonical blo
 
 ### Mempool Chunk Aggregation and Propagation
 
-(Per EIP-8288, adopted.) Aggregatable transactions enter the mempool as `[tx_payload, pq_witness]`. Mempool aggregators MAY batch pending transactions and fold their raw signatures into a single recursive STARK chunk covering the canonically sorted, deduplicated union of their `required_signatures(tx)` (bounded by `MAX_DEPS_PER_WRAPPER`), gossiping `[[tx_payload_1..k], chunk_stark]` (or `[tx_hash_1..k, chunk_stark]`) after verifying the proof.
+(Per EIP-8288, adopted.) Aggregatable transactions enter the mempool as `[tx_payload, pq_witness]`. Mempool aggregators MAY batch pending transactions and fold their raw signatures into a single recursive STARK chunk covering the canonically sorted, deduplicated union of their `required_signatures(tx)` (bounded by `MAX_DEPS_PER_WRAPPER`), gossiping `[[tx_payload_1..k], chunk_stark]` (or `[tx_hash_1..k, chunk_stark]`) after verifying the proof. `chunk_stark` uses the `block_stark_proof` encoding defined in [Block Validity](#block-encoding-header-commitments-and-block-validity).
 
 Because a STARK proves only **stateless proven signatures** `(scheme_auth, msg_hash, actorId)` — not nonces, balances, or Keystore state — if one transaction in a chunk is later invalidated (e.g., by a nonce conflict or actor revocation), the chunk proof remains valid for all other transactions in the chunk.
 
@@ -221,16 +221,21 @@ The execution `BlockHeader` commits to two 32-byte fields:
 
 Commitments in `BlockHeader` bind the exact witness to the block hash (preventing p2p witness-swapping DoS) while keeping bulky proofs and fallback signatures in the body so nodes MAY prune `pq_block_witness` payloads older than `MIN_EPOCHS_FOR_PQ_WITNESS` (mirroring EIP-4844 blob pruning) without affecting `transactionsRoot` or historical header verification.
 
-Where `block_stark_proof` (if non-empty) carries:
+Where `block_stark_proof` (if non-empty) is `rlp([stark_proof, proof_signatures])`, and `proof_signatures` is a list of `[scheme_auth, msg_hash, key_ref]` entries, deduplicated and sorted by the proven signature each denotes. `key_ref` is the 32-byte public key when `scheme_auth == LEANSPHINCS_AUTH` and the `actorId` otherwise. Each entry denotes:
 
-- one recursive STARK whose public inputs commit to a **deduplicated, canonically ordered** set of `(scheme_auth, msg_hash, actorId)` proven signatures via `block_deps_hash`, each proving a valid signature over `aggregatedDigest(msg_hash)`;
+- the proven signature `(scheme_auth, msg_hash, actorId)`, with `actorId = keccak256(scheme_auth ‖ key_ref)` for `LEANSPHINCS_AUTH` and `actorId = key_ref` otherwise;
+- the EIP-8288 dependency triple `(scheme, data_hash, verification_key_hash)`, with `scheme` the circuit id registered for `scheme_auth` in `AGGREGATION_VK_REGISTRY`, `data_hash = aggregatedDigest(msg_hash)`, and `verification_key_hash = key_ref`.
+
+For `LEANSPHINCS_AUTH` this triple is EIP-8288's leanSPHINCS dependency unchanged: the 32-byte key is its own `verification_key_hash`. For other schemes, EIP-8288's generic `verify(msg, hash(pub), (pub, sig))` transformation is instantiated with `hash(pub) = keccak256(scheme_auth ‖ pub)`, so the `verification_key_hash` is the `actorId` and the circuit checks the witnessed key against it. `stark_proof` carries:
+
+- one recursive STARK whose public inputs commit to the triples of `proof_signatures`, in order, via `block_deps_hash` as defined in EIP-8288, each proving a valid signature over `aggregatedDigest(msg_hash)`;
 - a `depth_counter` public input bounding recursion (decremented at each recursive step, base cases valid at `0`, aggregators set `max(children) + 1`);
 - per-scheme verification keys referenced as 32-byte commitments in `AGGREGATION_VK_REGISTRY`, with verifier data supplied as witness.
 
 Block validation constructs the unified set `PROVEN_SIGNATURES`:
 
 1. Verify `proven_signatures_hash` and `pq_witness_hash` against `required_signatures(block)` and `pq_block_witness`, and require `len(rlp(pq_block_witness)) <= MAX_PQ_BLOCK_WITNESS_BYTES`.
-2. Verify `block_stark_proof` (if non-empty) and add all signatures committed in `block_deps_hash` to `PROVEN_SIGNATURES`.
+2. If `block_stark_proof` is non-empty, require `proof_signatures` to be canonically sorted and deduplicated, compute `block_deps_hash` from its triples, verify `stark_proof` against it, and add the proven signature of every entry to `PROVEN_SIGNATURES`.
 3. Require `inline_fallback_sigs` to be canonically sorted and deduplicated by `(scheme_auth, msg_hash, actorId)`; for each `[scheme_auth, msg_hash, pubkey, signature]`, verify the native scheme signature over `aggregatedDigest(msg_hash)` and add `(scheme_auth, msg_hash, keccak256(scheme_auth ‖ pubkey))` to `PROVEN_SIGNATURES`.
 4. Require every signature in `required_signatures(block)` to be present in `PROVEN_SIGNATURES`.
 5. **Bloat bounds:**
@@ -258,6 +263,8 @@ This design supports clean phased rollout with zero user or Keystore migration:
 **One actor, two representations.** Deriving `actorId = keccak256(SCHEME_AUTH ‖ pubkey)` identically in `0x00` and `0x01` — inside the same canonical `SCHEME_AUTH` contract — means an account registers a PQ key once and never migrates between standalone inline verification and block-level STARK aggregation.
 
 **Pairing lattice (`ML-DSA`) and stateless hash-based (`leanSPHINCS`) authenticators.** Lattice-based ML-DSA (FIPS 204, EIP-8355) provides NIST compliance, cloud KMS/HSM support, and fast verification, while `leanSPHINCS` (EIP-8288) relies solely on Keccak-256 hash security with 32-byte public keys and native Lean Ethereum STARK circuits. Supporting both behind the uniform `SCHEME_AUTH` interface hedges cryptographic family risk without favoring one ecosystem.
+
+**Reusing the EIP-8288 circuit.** A validator must rebuild every dependency triple from `proof_signatures` to compute `block_deps_hash`, and a leanSPHINCS triple contains the public key, which cannot be recovered from an `actorId`. Carrying the 32-byte key in place of the `actorId` costs no extra bytes and lets the EIP-8288 leanSPHINCS circuit run unchanged, without proving Keccak over `scheme_auth ‖ pubkey` inside the STARK. Keys longer than 32 bytes go through EIP-8288's hash-of-key transformation anyway, and choosing `actorId` as that hash means their triples are built from proven signatures alone. Binding the representation through `aggregatedDigest` happens outside the circuit, in `data_hash`, so the circuit never needs to know which representation it is proving.
 
 **Direct top-level composite extraction over `0x04` self-reference.** Because `account_changes` is covered by `sender_sig_hash` and `payer_sig_hash`, requiring top-level `ThresholdAuthenticator` or `DelegateAuthenticator` authorizations to declare `0x04` entries over `sender_sig_hash` would create a hash cycle. Extracting `0x01` leaves directly from `sender_auth`, `payer_auth`, and `0x03.auth` (bounded by EIP-8130's depth-2 composition rules) eliminates the cycle with zero `0x04` overhead, while 1-byte `msg_ref` sentinels (`0x01`, `0x02`) cover custom validation-time authenticators on Full-AA chains.
 
